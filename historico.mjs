@@ -1,9 +1,10 @@
-// Ibovespa, dólar e histórico pro gráfico (precisa do token grátis da brapi em BRAPI_TOKEN).
+// Ibovespa, IFIX, dólar e histórico pro gráfico.
 //   site/mercado.json          { atualizadoEm, ibov, ifix, dolar: [valor, var %] | null }        (toda rodada)
 //   site/historico/TICKER.json [[data, abertura, máxima, mínima, fechamento], ...]               (uma vez por dia)
-// O plano grátis da brapi dá 3 meses de histórico diário e um ativo por consulta: o histórico sai só
-// pros ativos mais negociados, dentro do limite de 15.000 consultas por mês.
+// Ibovespa e histórico vêm do Yahoo (grátis, sem chave). A brapi (token em BRAPI_TOKEN) ficou só pro IFIX de agora:
+// o histórico de 250 ativos por ela estourava o limite de 15.000 consultas por mês e parou tudo em 29/11/2026.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cotacao, espera, grafico, velas } from './yahoo-base.mjs';
 
 const diaBR = (d) => new Date(d.getTime() - 3 * 3600 * 1000).toISOString().slice(0, 10);
 
@@ -12,23 +13,15 @@ const QUANTOS = 250; // ativos com histórico (os mais negociados)
 const SEMPRE = ['PETR4', 'VALE3', 'ITUB4', 'BBAS3', 'BBDC4', 'ABEV3', 'SANB11', 'WEGE3', 'BBSE3', 'ITSA4', 'TAEE11', 'EGIE3',
   'MXRF11', 'HGLG11', 'XPML11', 'KNRI11', 'BTLG11', 'VISC11', 'KNCA11', 'SNAG11', 'RZTR11', 'CPTS11', 'CPTR11'];
 
-if (!TOKEN) { console.log('sem BRAPI_TOKEN: pulei Ibovespa, dólar e histórico'); process.exit(0); }
-
+// uma tentativa só: sem a brapi, o IFIX sai do arquivo da B3
 async function brapi(caminho) {
+  if (!TOKEN) return null;
   const sep = caminho.includes('?') ? '&' : '?';
-  let status = 0;
-  for (let tentativa = 1; tentativa <= 3; tentativa++) {
-    const r = await fetch(`https://brapi.dev/api/${caminho}${sep}token=${TOKEN}`);
-    if (r.ok) return r.json();
-    status = r.status;
-    if (r.status === 404 || r.status === 400 || r.status === 401 || r.status === 403) break;
-    await new Promise((ok) => setTimeout(ok, 4000 * tentativa));
-  }
-  console.log(`brapi ${caminho.split('?')[0]}: ${status}`);
+  const r = await fetch(`https://brapi.dev/api/${caminho}${sep}token=${TOKEN}`).catch(() => null);
+  if (r?.ok) return r.json();
+  console.log(`brapi ${caminho.split('?')[0]}: ${r?.status || 'sem resposta'}`);
   return null;
 }
-
-const espera = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 // ---------- Ibovespa, IFIX e dólar (toda rodada) ----------
 // o dólar vem da AwesomeAPI (grátis, sem chave): o plano grátis da brapi não tem moedas
@@ -41,16 +34,21 @@ async function dolar() {
   } catch (e) {
     console.log(`dólar AwesomeAPI: ${e.message}`);
   }
-  // reserva: o dólar como "ativo" na brapi
-  const j = await brapi('quote/USDBRL%3DX');
-  const x = j?.results?.[0];
-  return x ? [x.regularMarketPrice, Math.round((x.regularMarketChangePercent || 0) * 100) / 100] : null;
+  return cotacao('BRL=X'); // reserva: o dólar do Yahoo
 }
 const indice = (j) => { const x = j?.results?.[0]; return x ? [x.regularMarketPrice, Math.round((x.regularMarketChangePercent || 0) * 100) / 100] : null; };
-const [ib, ifx, us] = await Promise.all([brapi('quote/%5EBVSP'), brapi('quote/IFIX'), dolar()]);
+// IFIX sem a brapi: o fechamento do último pregão, do arquivo da B3 (ifix.mjs) que volta do cache
+function ifixDaB3() {
+  try {
+    const h = JSON.parse(readFileSync('site/historico/IFIX.json', 'utf8'));
+    const [a, b] = [h[h.length - 2]?.[4], h[h.length - 1]?.[4]];
+    return a > 0 && b > 0 ? [b, Math.round((b / a - 1) * 10000) / 100] : null;
+  } catch { return null; }
+}
+const [ib, ifx, us] = await Promise.all([cotacao('^BVSP'), brapi('quote/IFIX'), dolar()]);
 mkdirSync('site/historico', { recursive: true });
-const mercado = { atualizadoEm: new Date().toISOString(), ibov: indice(ib), ifix: indice(ifx), dolar: us };
-if (!mercado.ibov) throw new Error('o Ibovespa não veio da brapi');
+const mercado = { atualizadoEm: new Date().toISOString(), ibov: ib, ifix: indice(ifx) || ifixDaB3(), dolar: us };
+if (!mercado.ibov) console.log('o Ibovespa não veio do Yahoo nesta rodada');
 writeFileSync('site/mercado.json', JSON.stringify(mercado));
 
 // ---------- histórico (uma vez por dia, na primeira rodada depois das 18h30) ----------
@@ -69,22 +67,20 @@ const cat = JSON.parse(readFileSync('site/catalogo.json', 'utf8')).a;
 const cot = existsSync('site/cotacoes.json') ? JSON.parse(readFileSync('site/cotacoes.json', 'utf8')).q : {};
 const emReais = (tk) => (cat[tk][4] || 0) * (cot[tk]?.[0] || 0);
 const porVolume = Object.keys(cat).sort((a, b) => emReais(b) - emReais(a));
-// o IFIX vem da B3 (ifix.mjs): a brapi só tem o último dia dele
+// o histórico do IFIX vem da B3 (ifix.mjs)
 const lista = [...new Set(['^BVSP', ...SEMPRE.filter((t) => cat[t]), ...porVolume])].slice(0, QUANTOS + 2);
 
 let feitos = 0;
 for (const tk of lista) {
-  const j = await brapi(`quote/${encodeURIComponent(tk)}?range=3mo&interval=1d`);
-  const h = j?.results?.[0]?.historicalDataPrice || [];
-  const velas = h
-    .filter((v) => v.close > 0)
-    .map((v) => [v.date, v.open, v.high, v.low, v.close]);
-  if (velas.length) {
-    writeFileSync(`site/historico/${tk === '^BVSP' ? 'IBOV' : tk}.json`, JSON.stringify(velas));
+  const v = velas(await grafico(tk === '^BVSP' ? tk : `${tk}.SA`, '3mo', '1d'));
+  if (v.length) {
+    writeFileSync(`site/historico/${tk === '^BVSP' ? 'IBOV' : tk}.json`, JSON.stringify(v));
     feitos++;
   }
-  await espera(250); // sem pressa: não estoura o limite por minuto
+  await espera(300); // sem pressa com o Yahoo
 }
+// veio pouca coisa (Yahoo fora do ar): não marca o dia como feito, a próxima rodada tenta de novo
+if (feitos < lista.length / 2) { console.log(`histórico: só ${feitos} de ${lista.length}, tento na próxima rodada`); process.exit(0); }
+writeFileSync('.historico-novo', '1');
 writeFileSync('site/historico/indice.json', JSON.stringify({ atualizadoEm: new Date().toISOString(), tickers: lista.map((t) => (t === '^BVSP' ? 'IBOV' : t)) }));
-writeFileSync('.historico-novo', '1'); // avisa o robô pra guardar no cache
 console.log(`ok: Ibovespa, dólar e histórico de ${feitos} ativos`);
