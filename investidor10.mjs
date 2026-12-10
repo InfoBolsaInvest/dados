@@ -1,6 +1,8 @@
 // Carteiras dos clientes do acompanhamento que usam o Investidor10: 1x por dia, depois das 18h, lê o link
 // público de cada um (campo i10 em carteiras/{uid}) e atualiza sozinho no app as posições (ações, FIIs, ETFs,
 // BDRs) e a renda fixa (Tesouro e CDB/LCI/LCA..., cada aplicação com a data, pelos lançamentos).
+// As criptomoedas vão à parte (campo cripto, com a versão em criptoEm): o app põe na seção Criptomoedas do cliente,
+// sem mexer nas posições da bolsa e sem avisar o cliente.
 // O link público não pede senha: é o próprio cliente que deixa a carteira visível e manda o link.
 // Travas: leitura que falha, que vem vazia ou que "perde" mais da metade da carteira de uma vez não mexe em nada
 // (provável instabilidade do site) e avisa no Telegram. Quando muda algo, avisa o dono no celular.
@@ -13,7 +15,7 @@ if (!TOKEN) { console.log('sem GOOGLE_TOKEN: pulei as carteiras do Investidor10'
 const FS = `https://firestore.googleapis.com/v1/projects/${PROJETO}/databases/(default)/documents`;
 const H = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
-const TIPOS = ['Ticker', 'Fii', 'Etf', 'Bdr']; // ações, FIIs (e Fiagro), ETFs e BDRs; Tesouro e renda fixa vêm à parte (rendaFixa); cripto não entra
+const TIPOS = ['Ticker', 'Fii', 'Etf', 'Bdr']; // ações, FIIs (e Fiagro), ETFs e BDRs; Tesouro e renda fixa vêm à parte (rendaFixa); cripto também (lerCripto)
 
 const brt = new Date(Date.now() - 3 * 3600 * 1000);
 const hoje = brt.toISOString().slice(0, 10);
@@ -84,6 +86,28 @@ async function posicoes(id, hash, tipo) {
     if (j.data.length < 100) break;
   }
   return out;
+}
+
+// criptomoedas: [{ moeda, q, pm }] e os campos a gravar quando mudou (null = não mexe). Falha ou leitura vazia com
+// cripto antes não mexe em nada (provável instabilidade): a parte da bolsa segue normal
+async function lerCripto(id, hash, velha) {
+  try {
+    const l = (await posicoes(id, hash, 'Crypto'))
+      .map((x) => ({ moeda: String(x.ticker || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), q: Number(x.quantity), pm: Math.round(Number(x.avg_price) * 10000) / 10000 }))
+      .filter((x) => x.moeda && x.q > 0 && x.pm > 0)
+      .sort((a, b) => a.moeda.localeCompare(b.moeda));
+    const antes = Array.isArray(velha) ? velha : [];
+    if (!l.length && antes.length) return { msg: ' Cripto veio vazia: mantive a anterior.', campos: null };
+    const chave = (v) => JSON.stringify(v.map((x) => [x.moeda, x.q, x.pm]));
+    if (chave(l) === chave(antes) && antes.length) return { msg: '', campos: null };
+    if (!l.length && !antes.length) return { msg: '', campos: null };
+    return {
+      msg: ` Cripto: ${l.length} ${l.length === 1 ? 'moeda' : 'moedas'}.`,
+      campos: { cripto: paraFs(l), criptoEm: { stringValue: new Date().toISOString() } },
+    };
+  } catch (e) {
+    return { msg: ` Não li a cripto (${e.message}).`, campos: null };
+  }
 }
 
 // lançamentos (compras e vendas, com data) de um grupo: 3 = renda fixa (CDB, LCI...), 5 = Tesouro Direto
@@ -248,6 +272,7 @@ for (const c of carteiras) {
   }
   try {
     const lidos = (await Promise.all(TIPOS.map((t) => posicoes(link.id, link.hash, t)))).flat();
+    const cr = await lerCripto(link.id, link.hash, c.cripto);
     const novo = {};
     const fora = [];
     for (const x of lidos) {
@@ -255,7 +280,7 @@ for (const c of carteiras) {
       const q = Number(x.quantity), pm = Number(x.avg_price);
       if (!(q > 0) || !(pm > 0)) continue;
       if (!catalogo[tk]) { fora.push(tk); continue; }
-      if (novo[tk]) { const t = novo[tk].q + q; novo[tk].pm = (novo[tk].pm * novo[tk].q + pm * q) / t; novo[tk].q = t; } else novo[tk] = { q, pm: Math.round(pm * 100) / 100 };
+      if (novo[tk]) { const t = novo[tk].q + q; novo[tk].pm = (novo[tk].pm * novo[tk].q + pm * q) / t; novo[tk].q = t; } else novo[tk] = { q, pm: Math.round(pm * 10000) / 10000 };
     }
     const velho = c.pos || {};
     const tksVelhos = Object.keys(velho).filter((tk) => velho[tk]?.q > 0);
@@ -268,7 +293,7 @@ for (const c of carteiras) {
         ? `${sumiram.length} de ${tksVelhos.length} ativos sumiram de uma vez`
         : custo(velho) > 0 && custo(novo) < custo(velho) / 2 ? 'o valor investido caiu mais da metade de uma vez' : '';
     if (suspeito && tksVelhos.length) {
-      await salvar({ i10Em: { stringValue: hoje }, i10Msg: { stringValue: `Não atualizei: ${suspeito}. Confira o Investidor10 e, se estiver certo, cole a lista no painel.` } });
+      await salvar({ i10Em: { stringValue: hoje }, i10Msg: { stringValue: `Não atualizei: ${suspeito}. Confira o Investidor10 e, se estiver certo, cole a lista no painel.${cr.msg}` }, ...(cr.campos || {}) });
       await telegram(`Carteira de ${nome}: não atualizei porque ${suspeito}. Pode ser instabilidade do site. Se a mudança for de verdade, cole a lista no painel.`);
       continue;
     }
@@ -290,7 +315,7 @@ for (const c of carteiras) {
     if (rfSumiu) rfFora.push('a renda fixa veio vazia, mantive a anterior');
     if (rfMudou) mud.push(`renda fixa: ${rf.length} ${rf.length === 1 ? 'aplicação' : 'aplicações'}`);
     const obs = (fora.length ? ` Fora da lista da B3 do app: ${fora.join(', ')}.` : '') + (rfFora.length ? ` Renda fixa que não entrou: ${rfFora.join(', ')}.` : '');
-    const campos = { i10Em: { stringValue: hoje }, i10Msg: { stringValue: (mud.length ? `Atualizada: ${mud.join('; ')}.` : 'Sem mudança.') + obs } };
+    const campos = { i10Em: { stringValue: hoje }, i10Msg: { stringValue: (mud.length ? `Atualizada: ${mud.join('; ')}.` : 'Sem mudança.') + obs + cr.msg }, ...(cr.campos || {}) };
     if (mud.length) {
       campos.pos = { mapValue: { fields: Object.fromEntries(Object.entries(novo).map(([tk, x]) => [tk, { mapValue: { fields: { q: num(x.q), pm: num(x.pm) } } }])) } };
       campos.rf = paraFs(rfSumiu ? c.rf : rf);
