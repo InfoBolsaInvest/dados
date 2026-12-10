@@ -320,7 +320,8 @@ async function apagarContas() {
   if (!pedidos.length) return;
   const donos = await lerDonos();
   if (!donos.size) { console.log('apagar contas: sem a lista de administradores, não apaguei nada'); return; }
-  const dados = (uid) => Promise.all(['usuarios', 'avisos', 'carteiras'].map((c) => fetch(`${FS}/${c}/${uid}`, { method: 'DELETE', headers: H })));
+  // gestao/{uid}/html/atual é o HTML da aba Gestão (sai junto com o resumo em gestao/{uid})
+  const dados = (uid) => Promise.all(['usuarios', 'avisos', 'carteiras', 'gestao', `gestao/${uid}/html`].map((c) => fetch(`${FS}/${c}/${c.startsWith('gestao/') ? 'atual' : uid}`, { method: 'DELETE', headers: H })));
   const tirar = (nome) => fetch(`https://firestore.googleapis.com/v1/${nome}`, { method: 'DELETE', headers: H });
   let apagadas = 0, erros = 0;
   for (const p of pedidos) {
