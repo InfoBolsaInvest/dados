@@ -3,6 +3,8 @@
 // BDRs) e a renda fixa (Tesouro e CDB/LCI/LCA..., cada aplicação com a data, pelos lançamentos).
 // As criptomoedas vão à parte (campo cripto, com a versão em criptoEm): o app põe na seção Criptomoedas do cliente,
 // sem mexer nas posições da bolsa e sem avisar o cliente.
+// Os ativos do exterior (Stocks, REITs e ETFs internacionais) também vão à parte (campo exterior, versão em exteriorEm):
+// preço na moeda de lá e o valor em reais que o próprio Investidor10 calcula; o app só mostra, para comparar.
 // O link público não pede senha: é o próprio cliente que deixa a carteira visível e manda o link.
 // Travas: leitura que falha, que vem vazia ou que "perde" mais da metade da carteira de uma vez não mexe em nada
 // (provável instabilidade do site) e avisa no Telegram. Quando muda algo, avisa o dono no celular.
@@ -107,6 +109,39 @@ async function lerCripto(id, hash, velha) {
     };
   } catch (e) {
     return { msg: ` Não li a cripto (${e.message}).`, campos: null };
+  }
+}
+
+// exterior: [{ tk, tipo, moeda, q, pm, preco, brl }] (pm e preco na moeda do ativo, brl = valor em reais pelo
+// Investidor10) e os campos a gravar quando mudou. Muda todo dia (preço), mas não conta como mudança da carteira:
+// não reescreve as posições nem avisa ninguém. Falha de leitura, ou vazio com lista antes, mantém a anterior
+const EXTERIOR = ['Stock', 'Reit', 'EtfInternational'];
+async function lerExterior(id, hash, velha) {
+  try {
+    const l = (await Promise.all(EXTERIOR.map(async (t) => (await posicoes(id, hash, t)).map((x) => ({ ...x, tipo: t })))))
+      .flat()
+      .map((x) => ({
+        tk: String(x.ticker || '').toUpperCase().replace(/[^A-Z0-9.]/g, ''),
+        tipo: x.tipo,
+        moeda: String(x.currency || 'USD').toUpperCase().replace(/[^A-Z]/g, '') || 'USD',
+        q: Number(x.quantity),
+        pm: Math.round(Number(x.avg_price) * 10000) / 10000,
+        preco: Math.round(Number(x.current_price) * 10000) / 10000,
+        brl: Math.round(Number(x.equity_brl) * 100) / 100,
+      }))
+      .filter((x) => x.tk && x.q > 0 && x.preco > 0 && x.brl > 0)
+      .sort((a, b) => a.tk.localeCompare(b.tk));
+    const antes = Array.isArray(velha) ? velha : [];
+    if (!l.length && antes.length) return { msg: ' Exterior veio vazio: mantive o anterior.', campos: null };
+    if (!l.length) return { msg: '', campos: null };
+    const chave = (v) => JSON.stringify(v.map((x) => [x.tk, x.tipo, x.moeda, x.q, x.pm, x.preco, x.brl]));
+    if (chave(l) === chave(antes)) return { msg: '', campos: null };
+    return {
+      msg: ` Exterior: ${l.length} ${l.length === 1 ? 'ativo' : 'ativos'}.`,
+      campos: { exterior: paraFs(l), exteriorEm: { stringValue: new Date().toISOString() } },
+    };
+  } catch (e) {
+    return { msg: ` Não li o exterior (${e.message}).`, campos: null };
   }
 }
 
@@ -273,6 +308,7 @@ for (const c of carteiras) {
   try {
     const lidos = (await Promise.all(TIPOS.map((t) => posicoes(link.id, link.hash, t)))).flat();
     const cr = await lerCripto(link.id, link.hash, c.cripto);
+    const ex = await lerExterior(link.id, link.hash, c.exterior);
     const novo = {};
     const fora = [];
     for (const x of lidos) {
@@ -293,7 +329,7 @@ for (const c of carteiras) {
         ? `${sumiram.length} de ${tksVelhos.length} ativos sumiram de uma vez`
         : custo(velho) > 0 && custo(novo) < custo(velho) / 2 ? 'o valor investido caiu mais da metade de uma vez' : '';
     if (suspeito && tksVelhos.length) {
-      await salvar({ i10Em: { stringValue: hoje }, i10Msg: { stringValue: `Não atualizei: ${suspeito}. Confira o Investidor10 e, se estiver certo, cole a lista no painel.${cr.msg}` }, ...(cr.campos || {}) });
+      await salvar({ i10Em: { stringValue: hoje }, i10Msg: { stringValue: `Não atualizei: ${suspeito}. Confira o Investidor10 e, se estiver certo, cole a lista no painel.${cr.msg}${ex.msg}` }, ...(cr.campos || {}), ...(ex.campos || {}) });
       await telegram(`Carteira de ${nome}: não atualizei porque ${suspeito}. Pode ser instabilidade do site. Se a mudança for de verdade, cole a lista no painel.`);
       continue;
     }
@@ -315,7 +351,7 @@ for (const c of carteiras) {
     if (rfSumiu) rfFora.push('a renda fixa veio vazia, mantive a anterior');
     if (rfMudou) mud.push(`renda fixa: ${rf.length} ${rf.length === 1 ? 'aplicação' : 'aplicações'}`);
     const obs = (fora.length ? ` Fora da lista da B3 do app: ${fora.join(', ')}.` : '') + (rfFora.length ? ` Renda fixa que não entrou: ${rfFora.join(', ')}.` : '');
-    const campos = { i10Em: { stringValue: hoje }, i10Msg: { stringValue: (mud.length ? `Atualizada: ${mud.join('; ')}.` : 'Sem mudança.') + obs + cr.msg }, ...(cr.campos || {}) };
+    const campos = { i10Em: { stringValue: hoje }, i10Msg: { stringValue: (mud.length ? `Atualizada: ${mud.join('; ')}.` : 'Sem mudança.') + obs + cr.msg + ex.msg }, ...(cr.campos || {}), ...(ex.campos || {}) };
     if (mud.length) {
       campos.pos = { mapValue: { fields: Object.fromEntries(Object.entries(novo).map(([tk, x]) => [tk, { mapValue: { fields: { q: num(x.q), pm: num(x.pm) } } }])) } };
       campos.rf = paraFs(rfSumiu ? c.rf : rf);
